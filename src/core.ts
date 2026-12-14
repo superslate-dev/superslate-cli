@@ -1,19 +1,7 @@
 import {randomBytes} from 'node:crypto'
-import {extname} from 'node:path'
+import {basename, extname} from 'node:path'
 
-import {
-  BUYER_CLI_NAME,
-  BUYER_CLI_PACKAGE_NAME,
-  CLI_NAME,
-  CLI_PACKAGE_NAME,
-  DEFAULT_SCOPE,
-  DELIVERY_BASE_URL,
-  DELIVERY_URL_VARIABLE,
-  DOCS_BASE_URL,
-  LICENSE_KEY_PREFIX,
-  LICENSE_KEY_VARIABLE,
-  SOURCE_BRAND_NAME,
-} from './constants.js'
+import {DEFAULT_SCOPE, SOURCE_BRAND_NAME} from './constants.js'
 
 const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const WHITESPACE_CHAR_RE = /\s/
@@ -36,24 +24,12 @@ const MOBILE_DOCS_LINK_RE = /\[([^\]]+)\]\(\.\/mobile\.md(?:#[^)]*)?\)/g
 const NAMED_IMPORT_LINE_RE =
   /^(\s*)(import(?:\s+type)?\s+(?:[\w$]+,\s*)?)\{([^}]+)\}(\s+from\s+.+)$/
 const WHITESPACE_RE = /\s+/
-const INTERNAL_AGENT_REFERENCE_RE = /internal\/|landing\/|seller-surface|studio-owned/i
-const INTERNAL_CLAUDE_REFERENCE_RE = /internal\/|landing\/|studio-owned/i
 const BETTER_AUTH_SECRET_LINE_RE = /^BETTER_AUTH_SECRET=.*$/m
 const HEX_64_RE = /^[a-f0-9]{64}$/
 const DATABASE_URL_LINE_RE = /^DATABASE_URL=.*$/m
 const GHA_CREDS_FILE_RE = /^gha-creds-.*\.json$/
-
 const ESCAPED_SOURCE_BRAND = SOURCE_BRAND_NAME.replace(REGEX_SPECIAL_CHARS_RE, '\\$&')
 const SOURCE_BRAND_RE = new RegExp(`\\b${ESCAPED_SOURCE_BRAND}\\b`, 'gi')
-const ESCAPED_CLI_NAME = CLI_NAME.replace(REGEX_SPECIAL_CHARS_RE, '\\$&')
-const SOURCE_DELIVERY_GUIDANCE_RE = new RegExp(
-  `pnpm dlx ${ESCAPED_CLI_NAME}|bunx ${ESCAPED_CLI_NAME}|${ESCAPED_CLI_NAME} repository`,
-  'i',
-)
-const VENDOR_BOOTSTRAPPER_GUIDANCE_RE = new RegExp(
-  `${ESCAPED_CLI_NAME}@\\d|public \`${ESCAPED_CLI_NAME}\` npm package`,
-  'i',
-)
 
 export interface BrandManifestEntry {
   path: string
@@ -109,7 +85,7 @@ export const START_BRAND_MANIFEST: readonly BrandManifestEntry[] = [
 /**
  * Everything the mobile edition owns. A tier without it must lose all of these and
  * leave no reference behind: a dangling workspace entry or docs page would break the
- * buyer's first `vp install --frozen-lockfile`.
+ * first `bun install --frozen-lockfile`.
  */
 export const MOBILE_EDITION_PATHS = ['apps/mobile', 'docs/mobile.md'] as const
 
@@ -282,7 +258,7 @@ export function universalLinkConfig(domain: string): {
  * Rewrites the Expo configuration as JSON rather than by text substitution: the
  * display name is brand text while the slug, scheme, and identifiers are not, and
  * a case-insensitive word replace cannot tell them apart. Any inherited EAS
- * project or update URL is dropped — the buyer claims their own with `eas init`.
+ * project or update URL is dropped — claim your own with `eas init`.
  */
 export function rewriteMobileAppConfig(content: string, identity: MobileIdentity): string {
   const parsed = JSON.parse(content) as {
@@ -340,7 +316,7 @@ function isJsonPrimitive(value: unknown): boolean {
  * repository formatter prints with its stringify parser, but not for any other
  * JSON file: there, an array of primitives that fits the print width stays on one
  * line. Rewriting a `.json` file with plain stringify therefore leaves the buyer's
- * project failing its own `vp check`.
+ * project failing its own `bun run check`.
  */
 export function stringifyRepositoryJson(value: unknown, indent = 0, column = 0): string {
   const pad = ' '.repeat(indent)
@@ -526,189 +502,6 @@ export function rewriteSiteWorkerName(content: string, appName: string): string 
   return content.replace(JSONC_WORKER_NAME_FIELD, `$1${appName}-site$2`)
 }
 
-function replaceMarkdownSection(content: string, heading: string, replacement: string): string {
-  const marker = `## ${heading}\n`
-  const start = content.indexOf(marker)
-  if (start === -1) throw new Error(`Agent instructions are missing the "${heading}" section.`)
-  const end = content.indexOf('\n## ', start + marker.length)
-  if (end === -1) throw new Error(`Agent instructions cannot delimit the "${heading}" section.`)
-  const sections = [content.slice(0, start).trim(), replacement.trim(), content.slice(end).trim()]
-  return `${sections.filter(Boolean).join('\n\n')}\n`
-}
-
-function removeParagraphContaining(content: string, fragment: string): string {
-  const paragraphs = content.split('\n\n')
-  const index = paragraphs.findIndex(paragraph => paragraph.includes(fragment))
-  if (index === -1) throw new Error(`Agent instructions are missing expected text: ${fragment}`)
-  paragraphs.splice(index, 1)
-  return paragraphs.join('\n\n')
-}
-
-export function rewriteBuyerAgentInstructions(content: string): string {
-  if (
-    content.includes('Audit and remediate the complete buyer-owned SaaS application') &&
-    !INTERNAL_AGENT_REFERENCE_RE.test(content)
-  ) {
-    return content
-  }
-
-  let rewritten = removeParagraphContaining(content, '`internal/` holds every seller-only surface')
-  rewritten = removeParagraphContaining(
-    rewritten,
-    'The root pnpm workspace includes only `apps/*` and `packages/*`.',
-  )
-  rewritten = replaceMarkdownSection(
-    rewritten,
-    'Product security audit scope',
-    `## Product security audit scope
-
-Audit and remediate the complete buyer-owned SaaS application: \`apps/\`, \`packages/\`, buyer
-documentation, and the configuration and deployment files that ship with it. \`agent-tooling/\` and
-\`packages/agent-context\` are optional, buyer-distributed development tooling; review them when agent
-behavior or distribution changes, but do not treat them as application runtime code. Do not vendor
-machine-local installed copies, compatibility symlinks, client configuration, or skill lock records
-into this repository.
-`,
-  )
-  rewritten = replaceMarkdownSection(rewritten, 'Landing boundary', '')
-  rewritten = rewritten
-    .split('\n')
-    .filter(line => !line.includes('| `internal`'))
-    .join('\n')
-    .replace('real env files, `internal/`, or\n  `bun.lock`', 'real env files, or `bun.lock`')
-
-  if (INTERNAL_AGENT_REFERENCE_RE.test(rewritten)) {
-    throw new Error('Buyer agent instructions still contain seller-only guidance.')
-  }
-  return rewritten
-}
-
-const BUYER_README_HEADING = '## Create your product'
-
-export function rewriteBuyerReadme(content: string): string {
-  if (content.includes(BUYER_README_HEADING)) return content
-
-  const anchor = '## Quick Start'
-  const index = content.indexOf(anchor)
-  if (index === -1) throw new Error('Repository README is missing the "Quick Start" heading.')
-
-  const bootstrap = `${BUYER_README_HEADING}
-
-Start here. Run the public bootstrapper and paste the licence key from your purchase receipt. It
-downloads this release's checksummed source, applies your own brand and package scope, and leaves
-you with a git-initialized project of your own.
-
-\`\`\`bash
-pnpm dlx ${CLI_NAME}@latest your-app
-cd your-app
-\`\`\`
-
-\`bunx ${CLI_NAME}@latest your-app\` is equivalent. Your licence key is on your purchase receipt and in
-the customer portal; pass it with \`--license-key\` or set \`${LICENSE_KEY_VARIABLE}\` to skip the
-prompt. The full walkthrough, including pinned tool versions, is in the
-[setup guide](${DOCS_BASE_URL}/docs/setup).
-
-The commands below run this foundation in place. Use them to read, diff, or verify the source — not
-to build your product.
-
-`
-
-  return `${content.slice(0, index)}${bootstrap}${content.slice(index)}`
-}
-
-export function stripDistributionReadmeBootstrap(content: string): string {
-  if (!content.includes(BUYER_README_HEADING)) return content
-  return replaceMarkdownSection(content, 'Create your product', '')
-}
-
-const REQUIRED_BUYER_CLI_CONSTANTS = ['CLI_NAME', 'CLI_PACKAGE_NAME', 'DEFAULT_SCOPE'] as const
-
-export function rewriteBuyerCliConstants(
-  content: string,
-  scope: string,
-  brandName: string,
-): string {
-  const buyerVariablePrefix = BUYER_CLI_NAME.toUpperCase().replaceAll('-', '_')
-  const buyerConstants: [string, string][] = [
-    ['CLI_NAME', BUYER_CLI_NAME],
-    ['CLI_PACKAGE_NAME', BUYER_CLI_PACKAGE_NAME],
-    ['DEFAULT_SCOPE', normalizeScope(scope)],
-    ['SOURCE_BRAND_NAME', brandName],
-    ['TEMPLATE_REPOSITORY', 'OWNER/REPOSITORY'],
-    ['DELIVERY_BASE_URL', 'https://releases.example.com'],
-    ['DOCS_BASE_URL', 'https://docs.example.com'],
-    ['DELIVERY_URL_VARIABLE', `${buyerVariablePrefix}_DELIVERY_URL`],
-    ['LICENSE_KEY_VARIABLE', `${buyerVariablePrefix}_LICENSE_KEY`],
-    ['LICENSE_KEY_PREFIX', 'LICENSE-'],
-  ]
-
-  let rewritten = content
-  for (const [name, value] of buyerConstants) {
-    const declaration = new RegExp(`^export const ${name} = '[^']*'$`, 'm')
-    if (!declaration.test(rewritten)) {
-      if (REQUIRED_BUYER_CLI_CONSTANTS.includes(name as never)) {
-        throw new Error(`Source CLI constants are missing ${name}.`)
-      }
-      continue
-    }
-    rewritten = rewritten.replace(declaration, `export const ${name} = '${value}'`)
-  }
-
-  const leaked = [
-    CLI_PACKAGE_NAME,
-    SOURCE_BRAND_NAME,
-    DELIVERY_BASE_URL,
-    DOCS_BASE_URL,
-    DELIVERY_URL_VARIABLE,
-    LICENSE_KEY_VARIABLE,
-    LICENSE_KEY_PREFIX,
-  ].filter(identity => rewritten.includes(identity))
-  if (leaked.length > 0) {
-    throw new Error(`Buyer CLI constants still name the source product: ${leaked.join(', ')}`)
-  }
-  return rewritten
-}
-
-export const SELLER_ONLY_ROOT_SCRIPTS = [
-  'release:distribute',
-  'release:publish-cli',
-  'release:upload',
-]
-
-export function stripSellerOnlyRootScripts(content: string): string {
-  const manifest = JSON.parse(content) as {scripts?: Record<string, string>}
-  for (const script of SELLER_ONLY_ROOT_SCRIPTS) delete manifest.scripts?.[script]
-  return `${JSON.stringify(manifest, null, 2)}\n`
-}
-
-export function rewriteBuyerClaudeInstructions(content: string): string {
-  if (!INTERNAL_CLAUDE_REFERENCE_RE.test(content)) return content
-
-  const rewritten = removeParagraphContaining(content, '`internal/landing/AGENTS.md`')
-  if (INTERNAL_CLAUDE_REFERENCE_RE.test(rewritten)) {
-    throw new Error('Buyer Claude instructions still contain seller-only guidance.')
-  }
-  return rewritten
-}
-
-export function rewriteBuyerSetupInstructions(content: string): string {
-  if (!content.includes('## Create a product repository')) return content
-  const rewritten = replaceMarkdownSection(content, 'Create a product repository', '')
-  if (SOURCE_DELIVERY_GUIDANCE_RE.test(rewritten)) {
-    throw new Error('Buyer setup instructions still contain source-delivery guidance.')
-  }
-  return rewritten
-}
-
-export function rewriteBuyerReleaseInstructions(content: string): string {
-  if (!content.includes('## npm bootstrapper')) return content
-  const rewritten = replaceMarkdownSection(content, 'npm bootstrapper', '')
-  if (VENDOR_BOOTSTRAPPER_GUIDANCE_RE.test(rewritten)) {
-    throw new Error('Buyer release instructions still contain vendor bootstrapper guidance.')
-  }
-  return rewritten
-}
-
 export function generateStartDevVars(
   example: string,
   secret = randomBytes(32).toString('base64'),
@@ -742,10 +535,7 @@ export function generateServerEnv(
 const SCOPE_EXTENSIONS = new Set(['.css', '.json', '.jsonc', '.md', '.ts', '.tsx', '.yaml', '.yml'])
 
 export function isScopeRewriteFile(path: string): boolean {
-  return (
-    SCOPE_EXTENSIONS.has(extname(path)) ||
-    path.replaceAll('\\', '/').endsWith('/.vite-hooks/pre-commit')
-  )
+  return SCOPE_EXTENSIONS.has(extname(path)) || basename(path) === 'bun.lock'
 }
 
 export function isTemplatePathExcluded(relativePath: string): boolean {
@@ -757,12 +547,8 @@ export function isTemplatePathExcluded(relativePath: string): boolean {
     return true
   if (parts.includes('.terraform')) return true
   if (parts.includes('.impeccable')) return true
-  if (parts.includes('.agent-evals') || parts.includes('.agents') || parts.includes('.claude'))
-    return true
+  if (parts.includes('.agents') || parts.includes('.claude')) return true
   if (normalized === 'skills-lock.json') return true
-  if (normalized === 'internal' || normalized.startsWith('internal/')) return true
-  if (normalized === 'marketing' || normalized.startsWith('marketing/')) return true
-  if (normalized === '.github/workflows/internal-commercial.yml') return true
   if (normalized === 'apps/worker' || normalized.startsWith('apps/worker/')) return true
   if (parts[0] === 'apps' && parts[1] === 'mobile') {
     const mobileEntry = parts[2] ?? ''
@@ -771,15 +557,9 @@ export function isTemplatePathExcluded(relativePath: string): boolean {
   if (parts.includes('.wrangler') || parts.includes('.astro')) return true
   if (parts.includes('dist') || parts.includes('out')) return true
   if (parts.includes('.next') || parts.includes('.source') || parts.includes('.turbo')) return true
-  if (normalized === 'bun.lock') return true
   if (normalized === '.vercelignore') return true
   if (basename.endsWith('.tfvars') || basename === 'backend.hcl') return true
   if (basename.includes('.tfstate') || GHA_CREDS_FILE_RE.test(basename)) return true
-  if (normalized === 'PLAN.md' || normalized === 'comments.md') return true
-  if (normalized === 'packages/create-app/src/cli-brand-contract.test.ts') return true
-  if (normalized === 'packages/create-app/src/commercial-contract.test.ts') return true
-  if (normalized === 'packages/create-app/LICENSE') return true
-  if (normalized === 'packages/create-app/README.md') return true
   if (normalized === 'apps/server/server') return true
   if (basename.endsWith('.tsbuildinfo')) return true
   if (

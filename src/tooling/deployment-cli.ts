@@ -53,14 +53,13 @@ export function parseDeploymentArguments(argv: string[]): DeploymentArguments {
 
 export async function runDeploymentConfigure(
   argv: string[],
-  productName: string,
   repositoryRoot = process.cwd(),
 ): Promise<void> {
   const parsed = parseDeploymentArguments(argv)
   const root = resolve(repositoryRoot)
   const rootPackage = JSON.parse(await readFile(`${root}/package.json`, 'utf8')) as {name?: string}
   if (!rootPackage.name) throw new Error('Root package name is required for deployment setup.')
-  prompts.intro(`${productName} deployment setup`)
+  prompts.intro('Deployment setup')
   try {
     const selection = await collectDeploymentSelection(parsed, parsed.yes)
     const removed = await applyDeploymentSelection(root, rootPackage.name, selection)

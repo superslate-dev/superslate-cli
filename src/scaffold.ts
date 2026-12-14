@@ -16,7 +16,7 @@ import {tmpdir} from 'node:os'
 import {basename, dirname, join, relative, resolve} from 'node:path'
 import {promisify} from 'node:util'
 
-import {BUYER_CLI_NAME, BUYER_CLI_PACKAGE_NAME, CLI_NAME, CLI_PACKAGE_NAME} from './constants.js'
+import {CLI_NAME, OLDEST_SUPPORTED_SOURCE} from './constants.js'
 import {
   deliveryBaseUrl,
   downloadAsset,
@@ -26,9 +26,12 @@ import {
   resolveRelease,
   type DownloadProgress,
 } from './delivery.js'
+import {runProcess} from './run-process.js'
 import {
   normalizeEditions,
-  pruneLockfileImporters,
+  rebuildLockfileWorkspaces,
+  type WorkspaceManifest,
+  stripDockerManifests,
   rewriteStartWorkerIdentifiers,
   selectedEditions,
   START_EDITION_OVERLAY,
@@ -58,13 +61,6 @@ import {
   stripMobileRootScripts,
   isScopeRewriteFile,
   isTemplatePathExcluded,
-  rewriteBuyerAgentInstructions,
-  rewriteBuyerClaudeInstructions,
-  rewriteBuyerCliConstants,
-  stripDistributionReadmeBootstrap,
-  stripSellerOnlyRootScripts,
-  rewriteBuyerReleaseInstructions,
-  rewriteBuyerSetupInstructions,
   rewriteBrandContent,
   rewriteRootPackageName,
   rewriteScopeContent,
@@ -245,6 +241,19 @@ function chooseEditions(
   return selection
 }
 
+function isOlderVersion(version: string, reference: string): boolean {
+  return version.localeCompare(reference, 'en', {numeric: true}) < 0
+}
+
+export function assertSupportedSource(releaseTag: string): void {
+  const numeric = (tag: string) => tag.replace(/^v|-rc\..*$/g, '')
+  if (isOlderVersion(numeric(releaseTag), numeric(OLDEST_SUPPORTED_SOURCE))) {
+    throw new Error(
+      `This version creates projects from ${OLDEST_SUPPORTED_SOURCE} onwards. For ${releaseTag}, run ${CLI_NAME}@0.12.0 instead.`,
+    )
+  }
+}
+
 async function downloadLicensedTemplate(
   target: string,
   licenseKey: string,
@@ -256,6 +265,7 @@ async function downloadLicensedTemplate(
   const index = await resolveRelease(licenseKey, baseUrl)
   const selection = chooseEditions(requested, entitledSelection(index))
   const releaseTag = sourceVersion ?? index.latest
+  assertSupportedSource(releaseTag)
   const {artifact, checksum: checksumName, manifest: manifestName} = releaseAssetNames(releaseTag)
 
   const temporaryDirectory = await mkdtemp(join(tmpdir(), `${CLI_NAME}-`))
@@ -370,7 +380,7 @@ async function markdownDocuments(target: string): Promise<string[]> {
   const pages = await readdir(join(target, 'docs'), {recursive: true}).catch(() => [] as string[])
   return [
     'AGENTS.md',
-    ...pages.filter(page => page.endsWith('.md')).map(page => join('docs', page)),
+    ...pages.filter(page => /\.mdx?$/.test(page)).map(page => join('docs', page)),
   ]
 }
 
@@ -391,12 +401,6 @@ async function applyMobileIdentity(
   )
 }
 
-/**
- * A tier without the mobile edition must produce a project that installs and
- * verifies exactly like one that never had it, so every reference goes with the
- * directory: root scripts, the knip workspace, the docs page, its site entry and
- * every link to it, and the lockfile importer pnpm compares against the workspace on disk.
- */
 async function removeMobileEdition(target: string): Promise<void> {
   for (const path of MOBILE_EDITION_PATHS) {
     await rm(join(target, path), {recursive: true, force: true})
@@ -409,8 +413,8 @@ async function removeMobileEdition(target: string): Promise<void> {
     await rewriteIfPresent(join(target, page), stripMobileDocsReferences)
   }
   await rewriteIfPresent(join(target, 'apps/docs/lib/source.ts'), stripMobileDocsSource)
-  await rewriteIfPresent(join(target, 'pnpm-lock.yaml'), content =>
-    pruneLockfileImporters(content, ['apps/mobile']),
+  await rewriteIfPresent(join(target, 'apps/server/Dockerfile'), content =>
+    stripDockerManifests(content, ['apps/mobile']),
   )
 }
 
@@ -425,8 +429,8 @@ async function removeStartEdition(target: string): Promise<void> {
   for (const page of await markdownDocuments(target)) {
     await rewriteIfPresent(join(target, page), stripStartReferences)
   }
-  await rewriteIfPresent(join(target, 'pnpm-lock.yaml'), content =>
-    pruneLockfileImporters(content, ['apps/start']),
+  await rewriteIfPresent(join(target, 'apps/server/Dockerfile'), content =>
+    stripDockerManifests(content, ['apps/start']),
   )
 }
 
@@ -450,11 +454,6 @@ async function pruneToKeptPaths(
   }
 }
 
-/**
- * The Start edition on its own is the Start app, the two workspace packages it
- * imports, and a root written for it. The root files live in the edition
- * overlay so they are reviewed as files rather than assembled from fragments.
- */
 async function reduceToStartEdition(target: string): Promise<void> {
   const overlay = join(target, START_EDITION_OVERLAY)
   const overlayPackage = await readFile(join(overlay, 'package.json'), 'utf8')
@@ -473,9 +472,6 @@ async function reduceToStartEdition(target: string): Promise<void> {
   await rewriteIfPresent(join(target, 'knip.json'), content =>
     stripKnipWorkspaces(content, removedWorkspaces),
   )
-  await rewriteIfPresent(join(target, 'pnpm-lock.yaml'), content =>
-    pruneLockfileImporters(content, removedWorkspaces),
-  )
 }
 
 async function isStartOnlyTree(target: string): Promise<boolean> {
@@ -493,6 +489,37 @@ export async function assembleEditions(
   if (!selection.web && !(await isStartOnlyTree(target))) await reduceToStartEdition(target)
   if (!keepStartOverlay)
     await rm(join(target, START_EDITION_OVERLAY), {recursive: true, force: true})
+  await syncLockfile(target)
+}
+
+async function formatProject(target: string): Promise<void> {
+  if (!(await exists(join(target, '.oxfmtrc.json')))) return
+  await runProcess('bun', ['fmt'], {cwd: target}).catch(() => undefined)
+}
+
+async function relayoutLockfile(target: string): Promise<void> {
+  if (!(await exists(join(target, 'bun.lock')))) return
+  const {exitCode, stderr} = await runProcess('bun', ['install', '--lockfile-only'], {cwd: target})
+  if (exitCode !== 0)
+    throw new Error(`Could not settle the lockfile for the selected editions: ${stderr}`)
+}
+
+async function syncLockfile(target: string): Promise<void> {
+  const lockfilePath = join(target, 'bun.lock')
+  if (!(await exists(lockfilePath))) return
+  const content = await readFile(lockfilePath, 'utf8')
+  const {workspaces} = JSON.parse(content.replace(/,(\s*[}\]])/g, '$1')) as {
+    workspaces: Record<string, unknown>
+  }
+  const manifests: Record<string, WorkspaceManifest | undefined> = {}
+  for (const path of Object.keys(workspaces)) {
+    const manifest = await readFile(join(target, path, 'package.json'), 'utf8').catch(
+      () => undefined,
+    )
+    manifests[path] =
+      manifest === undefined ? undefined : (JSON.parse(manifest) as WorkspaceManifest)
+  }
+  await writeFile(lockfilePath, rebuildLockfileWorkspaces(content, manifests))
 }
 
 async function applyStartIdentity(target: string, appName: string): Promise<void> {
@@ -529,95 +556,6 @@ async function generateEnvironmentFiles(target: string, databasePort = 5432): Pr
   const docsExample = await readFile(join(target, 'apps/docs/.env.example'), 'utf8')
   await writeFile(join(target, 'apps/docs/.env'), docsExample)
   await writeFile(join(target, '.env'), `POSTGRES_PORT=${databasePort}\n`)
-}
-
-async function neutralizeAgentInstructions(target: string): Promise<void> {
-  const agentPath = join(target, 'AGENTS.md')
-  const claudePath = join(target, 'CLAUDE.md')
-  const readmePath = join(target, 'README.md')
-  await writeFile(agentPath, rewriteBuyerAgentInstructions(await readFile(agentPath, 'utf8')))
-  await writeFile(claudePath, rewriteBuyerClaudeInstructions(await readFile(claudePath, 'utf8')))
-  await writeFile(readmePath, stripDistributionReadmeBootstrap(await readFile(readmePath, 'utf8')))
-
-  const rootPackagePath = join(target, 'package.json')
-  await writeFile(
-    rootPackagePath,
-    stripSellerOnlyRootScripts(await readFile(rootPackagePath, 'utf8')),
-  )
-}
-
-async function neutralizeSourceCli(
-  target: string,
-  scope: string,
-  brandName: string,
-): Promise<void> {
-  if (String(CLI_NAME) === BUYER_CLI_NAME && String(CLI_PACKAGE_NAME) === BUYER_CLI_PACKAGE_NAME)
-    return
-
-  const rootPackagePath = join(target, 'package.json')
-  const rootPackage = JSON.parse(await readFile(rootPackagePath, 'utf8')) as {
-    scripts?: Record<string, string>
-  }
-  const sourceScript = rootPackage.scripts?.[CLI_NAME]
-  if (!sourceScript) throw new Error(`Root package is missing the ${CLI_NAME} script.`)
-  rootPackage.scripts![BUYER_CLI_NAME] = sourceScript
-  delete rootPackage.scripts![CLI_NAME]
-  await writeFile(rootPackagePath, `${JSON.stringify(rootPackage, null, 2)}\n`)
-
-  const cliPackagePath = join(target, 'packages/create-app/package.json')
-  const cliPackage = JSON.parse(await readFile(cliPackagePath, 'utf8')) as {
-    name?: string
-    version?: string
-    private?: boolean
-    bin?: Record<string, string>
-    description?: string
-    homepage?: string
-    bugs?: unknown
-    author?: unknown
-    repository?: unknown
-    keywords?: string[]
-    files?: string[]
-    publishConfig?: unknown
-  }
-  if (cliPackage.name !== CLI_PACKAGE_NAME || !cliPackage.bin?.[CLI_NAME]) {
-    throw new Error(`Source CLI package must expose ${CLI_PACKAGE_NAME} as ${CLI_NAME}.`)
-  }
-  cliPackage.bin = {[BUYER_CLI_NAME]: './src/cli.ts'}
-  delete cliPackage.description
-  delete cliPackage.homepage
-  delete cliPackage.bugs
-  delete cliPackage.author
-  delete cliPackage.repository
-  delete cliPackage.keywords
-  delete cliPackage.files
-  delete cliPackage.publishConfig
-  const {name: _sourceName, version: cliVersion, ...cliPackageRemainder} = cliPackage
-  await writeFile(
-    cliPackagePath,
-    `${JSON.stringify(
-      {name: BUYER_CLI_PACKAGE_NAME, version: cliVersion, private: true, ...cliPackageRemainder},
-      null,
-      2,
-    )}\n`,
-  )
-
-  const constantsPath = join(target, 'packages/create-app/src/constants.ts')
-  await writeFile(
-    constantsPath,
-    rewriteBuyerCliConstants(await readFile(constantsPath, 'utf8'), scope, brandName),
-  )
-
-  const brandingPath = join(target, 'docs/golden-paths/customize-branding-design-tokens.md')
-  const branding = await readFile(brandingPath, 'utf8')
-  await writeFile(brandingPath, branding.replaceAll(`pnpm ${CLI_NAME}`, `pnpm ${BUYER_CLI_NAME}`))
-
-  const setupPath = join(target, 'docs/setup.md')
-  await writeFile(setupPath, rewriteBuyerSetupInstructions(await readFile(setupPath, 'utf8')))
-  const releasesPath = join(target, 'docs/releases.md')
-  await writeFile(
-    releasesPath,
-    rewriteBuyerReleaseInstructions(await readFile(releasesPath, 'utf8')),
-  )
 }
 
 async function initializeRepository(target: string): Promise<void> {
@@ -683,11 +621,10 @@ export async function scaffold(options: ScaffoldOptions): Promise<ScaffoldReport
     await renameFrontendWorker(target, options.appName)
     await renameSiteWorker(target, options.appName)
     const scope = await applyScopeRewrite(target, options.scope)
-    if (selection.web) {
-      await neutralizeAgentInstructions(target)
-      await neutralizeSourceCli(target, options.scope, options.brandName)
-    }
     const brand = await applyBrandRewrite(target, options.brandName)
+    await syncLockfile(target)
+    await relayoutLockfile(target)
+    await formatProject(target)
     if (selection.web) await generateEnvironmentFiles(target, options.databasePort)
     if (selection.start) await generateStartEnvironment(target)
     if (options.initializeGit) await initializeRepository(target)

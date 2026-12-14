@@ -231,7 +231,7 @@ The production hosts are:
 
 1. Create a Cloudflare Workers project rooted at \`apps/web\`. It uses \`apps/web/wrangler.toml\`, which
    serves \`dist\` as static assets with single-page-application fallback.
-2. Build with \`pnpm run build:prod\` and these variables:
+2. Build with \`bun run build:prod\` and these variables:
 
    \`\`\`text
    VITE_APP_ENV=production

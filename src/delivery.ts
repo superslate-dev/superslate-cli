@@ -20,7 +20,7 @@ export interface ReleaseIndex {
   latest: string
   versions: string[]
   /**
-   * Editions the licence entitles this buyer to. A delivery service that predates
+   * Editions the licence covers. A delivery service that predates
    * per-edition sales lists only add-ons beyond the web foundation, or nothing, so
    * a list naming neither `web` nor `start` reads as the foundation plus those
    * add-ons. A missing entitlement must never grant one.
@@ -116,7 +116,7 @@ export function releaseAssetNames(releaseTag: string): ReleaseAssetNames {
 
 function describeFailure(status: number, subject: string): string {
   if (status === 401) {
-    return 'That licence key was not accepted. Copy it exactly from your purchase receipt or the customer portal (polar.sh).'
+    return 'That licence key was not accepted. Copy it exactly from your purchase receipt or the Dodo Payments customer portal.'
   }
   if (status === 429) {
     return 'Too many download requests for this licence key. Wait a minute and try again.'

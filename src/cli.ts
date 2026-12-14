@@ -15,10 +15,12 @@ import {
   validateLicenseKey,
   type DownloadProgress,
 } from './delivery.js'
-import {agentSetupUsage, runAgentSetup} from './agent-setup.js'
-import {runDeploymentConfigure} from './deployment-cli.js'
+import {runDeploymentConfigure} from '@app/tooling/deployment-cli'
 import {isEntrypoint, runCaptured, runInherited} from './runtime.js'
-import {collectDeploymentSelection, type DeploymentPromptDefaults} from './deployment-prompts.js'
+import {
+  collectDeploymentSelection,
+  type DeploymentPromptDefaults,
+} from '@app/tooling/deployment-prompts'
 import {
   applyDeploymentSelection,
   cloudLabels,
@@ -26,7 +28,7 @@ import {
   parseFrontendTarget,
   parseStorageProvider,
   type DeploymentSelection,
-} from './deployment.js'
+} from '@app/tooling/deployment'
 import type {EditionName} from './editions.js'
 import {scaffold} from './scaffold.js'
 
@@ -78,21 +80,18 @@ class CliCancelled extends Error {}
 
 export function usage(): string {
   return `Usage: ${CLI_NAME} [app-name] [options]
-       ${CLI_NAME} agent setup [options]
        ${CLI_NAME} deploy configure [options]
 
-Create a buyer-owned SaaS application from your licensed ${suggestBrandName(CLI_NAME)} release.
+Create your own SaaS application from your licensed ${suggestBrandName(CLI_NAME)} release.
 
 Options:
   --license-key <key> Licence key from your purchase (or set ${LICENSE_KEY_VARIABLE})
   --source-version <version> Pin an immutable release (default: the latest you are entitled to)
-  --from <path>       Use a local Git checkout, tracked files only (maintainer/testing)
   --web / --no-web    Include or exclude the web foundation: the React app and the API
   --mobile / --no-mobile Include or exclude the mobile edition, which ships with the web
                       foundation it runs on
   --start-edition / --no-start-edition Include or exclude the TanStack Start edition
-                      Editions default to whatever your licence entitles you to;
-                      --from defaults to the web foundation alone
+                      Editions default to whatever your licence entitles you to
   --bundle-id <id>    Reverse-DNS iOS/Android identifier (default: com.<app-name>.app)
   --app-domain <host> Host serving your web app, wired as an iOS/Android universal link
                       so emailed sign-in and invite links open the app (default: none)
@@ -116,11 +115,8 @@ Options:
   -v, --version       Print the CLI version
   -h, --help          Show this help
 
-Agent tooling:
-  ${agentSetupUsage(CLI_NAME)}
-
 Deployment:
-  Run pnpm deploy:configure inside a generated app to make a deferred deployment selection.
+  Run bun run deploy:configure inside a generated app to make a deferred deployment selection.
   The TanStack Start edition always deploys to Cloudflare Workers and D1.`
 }
 
@@ -310,7 +306,7 @@ async function collectOptions(parsed: Arguments): Promise<CliOptions> {
       ? true
       : await unwrapPrompt(
           await prompts.confirm({
-            message: 'Install dependencies with pnpm?',
+            message: 'Install dependencies with Bun?',
             initialValue: true,
           }),
         ))
@@ -436,7 +432,7 @@ function commandFailureOutput(stdout: string, stderr: string): string {
 }
 
 async function installDependencies(target: string): Promise<void> {
-  const {stdout, stderr, exitCode} = await runCaptured(['pnpm', 'install', '--frozen-lockfile'], {
+  const {stdout, stderr, exitCode} = await runCaptured(['bun', 'install', '--frozen-lockfile'], {
     cwd: target,
     env: {...process.env, CI: '1'},
   })
@@ -458,7 +454,7 @@ async function startDevelopment(target: string): Promise<void> {
     'Development servers are starting. Ctrl+C stops app servers; Postgres stays running.',
   )
 
-  const exitCode = await runInherited(['pnpm', 'run', 'dev'], {cwd: target})
+  const exitCode = await runInherited(['bun', 'run', 'dev'], {cwd: target})
   if (exitCode !== 0 && exitCode !== 130) {
     throw new Error(`Development servers exited with code ${exitCode}.`)
   }
@@ -589,8 +585,8 @@ async function createApplication(
     }
     if (options.installDependencies) {
       await runStep(
-        'Installing dependencies with pnpm',
-        'Dependencies installed with pnpm',
+        'Installing dependencies with Bun',
+        'Dependencies installed with Bun',
         () => installDependencies(staging),
         prompts.spinner({indicator: 'timer'}),
       )
@@ -616,8 +612,8 @@ function completionDetails(
   database: string
 } {
   const targetName = relative(process.cwd(), target) || options.appName
-  const install = options.installDependencies ? [] : ['vp install --frozen-lockfile']
-  const run = editions.includes('web') ? ['pnpm dev'] : ['pnpm db:migrate', 'pnpm dev']
+  const install = options.installDependencies ? [] : ['bun install --frozen-lockfile']
+  const run = editions.includes('web') ? ['bun run dev'] : ['bun run db:migrate', 'bun run dev']
   return {
     directory: `./${targetName}`,
     commands: [`cd ${targetName}`, ...install, ...run].join('\n'),
@@ -631,14 +627,9 @@ export function printRunnableCommands(commands: string): void {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2)
-  if (argv[0] === 'agent') {
-    if (argv[1] !== 'setup') throw new Error('Unknown agent command. Use `agent setup`.')
-    await runAgentSetup(argv.slice(2), CLI_NAME)
-    return
-  }
   if (argv[0] === 'deploy') {
     if (argv[1] !== 'configure') throw new Error('Unknown deploy command. Use `deploy configure`.')
-    await runDeploymentConfigure(argv.slice(2), suggestBrandName(CLI_NAME))
+    await runDeploymentConfigure(argv.slice(2))
     return
   }
   const parsed = parseArguments(argv)
@@ -660,7 +651,7 @@ async function main(): Promise<void> {
   if (!editions.includes('web')) {
     prompts.log.step('Run locally')
     prompts.log.info(
-      'Start     http://localhost:3003. apps/start/.dev.vars holds a fresh auth secret.\n          Deploy with `pnpm deploy:worker`; see apps/start/docs/deploy.md.',
+      'Start     http://localhost:3003. apps/start/.dev.vars holds a fresh auth secret.\n          Deploy with `bun run deploy:worker`; see apps/start/docs/deploy.md.',
     )
     prompts.outro(`${options.brandName} is ready.`)
     printRunnableCommands(completion.commands)
@@ -679,7 +670,7 @@ async function main(): Promise<void> {
     }
     if (mobile) {
       prompts.log.info(
-        'Mobile    pnpm dev:mobile — run `npx eas init` inside apps/mobile to claim your own\n          Expo project before the first build. See docs/mobile.md.',
+        'Mobile    bun run dev:mobile — run `npx eas init` inside apps/mobile to claim your own\n          Expo project before the first build. See docs/mobile.md.',
       )
     }
     if (options.deployment) {
@@ -687,7 +678,7 @@ async function main(): Promise<void> {
         `Deployment ${cloudLabels[options.deployment.cloud]} + ${options.deployment.storageProvider} + ${options.deployment.frontendTarget} locked. Review deployment/README.md.`,
       )
     } else {
-      prompts.log.info('Deployment deferred. Run `pnpm deploy:configure` when you are ready.')
+      prompts.log.info('Deployment deferred. Run `bun run deploy:configure` when you are ready.')
     }
     prompts.outro(`${options.brandName} is ready.`)
     printRunnableCommands(completion.commands)
